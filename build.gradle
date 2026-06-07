@@ -1,0 +1,63 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.141'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+repositories {
+    mavenCentral()
+}
+
+neoForge {
+    version = project.neo_version
+
+    runs {
+        client {
+            client()
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+dependencies {
+    jarJar(implementation('com.github.luben:zstd-jni:1.5.7-4')) {
+        version {
+            strictly '[1.5.7,1.6)'
+            prefer '1.5.7-4'
+        }
+    }
+    jarJar(implementation('org.msgpack:msgpack-core:0.9.10')) {
+        version {
+            strictly '[0.9,1.0)'
+            prefer '0.9.10'
+        }
+    }
+
+    additionalRuntimeClasspath 'com.github.luben:zstd-jni:1.5.7-4'
+    additionalRuntimeClasspath 'org.msgpack:msgpack-core:0.9.10'
+
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+}
