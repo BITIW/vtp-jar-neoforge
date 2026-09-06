@@ -58,6 +58,22 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
+tasks.named('processResources', ProcessResources).configure {
+    def replacements = [
+            loader_version_range: loader_version_range,
+            minecraft_version_range: minecraft_version_range,
+            mod_id: mod_id,
+            mod_license: mod_license,
+            mod_name: mod_name,
+            mod_version: mod_version,
+            neo_version: neo_version
+    ]
+    inputs.properties(replacements)
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(replacements)
+    }
+}
+
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
 }

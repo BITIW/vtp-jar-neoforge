@@ -13,8 +13,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public record VtpTexturePack(
         String name,
@@ -101,10 +104,11 @@ public record VtpTexturePack(
             Value iconValue = get(root, "icon");
             if (iconValue != null && !iconValue.isNilValue()) {
                 icon = blob(iconValue.asMapValue());
-                validateBlob(fileLength, icon, "icon");
+                validateBlob(fileLength, blobSectionOffset, icon, "icon");
             }
 
             List<AtlasBlob> atlases = new ArrayList<>();
+            Set<Integer> atlasIndices = new HashSet<>();
             for (Value value : array(root, "atlases")) {
                 MapValue atlas = value.asMapValue();
                 AtlasBlob blob = new AtlasBlob(
@@ -115,10 +119,16 @@ public record VtpTexturePack(
                         integer(atlas, "height", true),
                         integer(atlas, "entries", true)
                 );
-                validateBlob(fileLength, blob.asBlob(), "atlas");
+                require(blob.index() >= 0 && atlasIndices.add(blob.index()),
+                        "duplicate or negative VTP atlas index: " + blob.index());
+                require(blob.width() > 0 && blob.height() > 0 && blob.entries() > 0,
+                        "invalid VTP atlas declaration: " + blob.index());
+                validateBlob(fileLength, blobSectionOffset, blob.asBlob(), "atlas");
                 atlases.add(blob);
             }
             require(!atlases.isEmpty(), "VTP contains no atlas blobs");
+            validateNonOverlapping(icon, atlases);
+            require(!unpacker.hasNext(), "trailing values after VTP header");
 
             return new VtpTexturePack(
                     string(root, "name", true),
@@ -135,7 +145,7 @@ public record VtpTexturePack(
 
     public static byte[] copyBlob(byte[] source, Blob blob) {
         int start = Math.toIntExact(blob.offset());
-        int end = Math.toIntExact(blob.offset() + blob.length());
+        int end = Math.toIntExact(Math.addExact(blob.offset(), blob.length()));
         return Arrays.copyOfRange(source, start, end);
     }
 
@@ -147,11 +157,29 @@ public record VtpTexturePack(
         );
     }
 
-    private static void validateBlob(long fileLength, Blob blob, String kind) throws IOException {
+    private static void validateBlob(long fileLength, long blobSectionOffset, Blob blob, String kind)
+            throws IOException {
         require(blob.offset() >= 0 && blob.length() >= 0, "invalid VTP " + kind + " blob range");
         long end = Math.addExact(blob.offset(), blob.length());
+        require(blob.offset() >= blobSectionOffset,
+                "VTP " + kind + " blob starts inside the header");
         require(end <= fileLength, "VTP " + kind + " blob range exceeds file size");
         require(end <= Integer.MAX_VALUE, "VTP " + kind + " blob is too large for this build");
+    }
+
+    private static void validateNonOverlapping(Blob icon, List<AtlasBlob> atlases)
+            throws IOException {
+        List<Blob> blobs = new ArrayList<>(atlases.size() + (icon == null ? 0 : 1));
+        if (icon != null) {
+            blobs.add(icon);
+        }
+        atlases.stream().map(AtlasBlob::asBlob).forEach(blobs::add);
+        blobs.sort(Comparator.comparingLong(Blob::offset));
+        long previousEnd = -1;
+        for (Blob blob : blobs) {
+            require(blob.offset() >= previousEnd, "overlapping VTP blob ranges");
+            previousEnd = Math.addExact(blob.offset(), blob.length());
+        }
     }
 
     private static List<Value> array(MapValue map, String key) {

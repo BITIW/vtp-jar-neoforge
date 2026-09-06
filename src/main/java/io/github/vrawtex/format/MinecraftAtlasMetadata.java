@@ -13,6 +13,7 @@ import java.util.Map;
 
 public record MinecraftAtlasMetadata(
         int version,
+        int padding,
         String packMcmeta,
         List<Sidecar> sidecars,
         List<Entry> entries
@@ -28,6 +29,8 @@ public record MinecraftAtlasMetadata(
             if (!"vrawtex.minecraft_atlas".equals(kind) || version != 2) {
                 throw new IOException("not a supported vrawtex.minecraft_atlas v2");
             }
+            int padding = integer(root, "pad", true);
+            require(padding >= 0, "negative atlas padding");
 
             List<Sidecar> sidecars = new ArrayList<>();
             for (Value value : array(root, "sidecars")) {
@@ -42,17 +45,32 @@ public record MinecraftAtlasMetadata(
             List<Entry> entries = new ArrayList<>();
             for (Value value : array(root, "entries")) {
                 MapValue entry = value.asMapValue();
-                entries.add(new Entry(
+                Entry decoded = new Entry(
+                        integer(entry, "id", true),
                         string(entry, "resource", true),
                         string(entry, "overlay", false),
                         integer(entry, "x", true),
                         integer(entry, "y", true),
                         integer(entry, "w", true),
                         integer(entry, "h", true),
+                        integer(entry, "source_width", true),
+                        integer(entry, "source_height", true),
                         string(entry, "mcmeta", false)
-                ));
+                );
+                require(decoded.x() >= 0 && decoded.y() >= 0
+                                && decoded.width() > 0 && decoded.height() > 0
+                                && decoded.sourceWidth() > 0 && decoded.sourceHeight() > 0,
+                        "invalid atlas entry dimensions: " + decoded.resource());
+                entries.add(decoded);
             }
-            return new MinecraftAtlasMetadata(version, string(root, "pack_mcmeta", false), sidecars, entries);
+            require(!unpacker.hasNext(), "trailing values after minecraft-atlas metadata");
+            return new MinecraftAtlasMetadata(
+                    version,
+                    padding,
+                    string(root, "pack_mcmeta", false),
+                    sidecars,
+                    entries
+            );
         } catch (RuntimeException exception) {
             throw new IOException("invalid minecraft-atlas MessagePack metadata", exception);
         }
@@ -95,9 +113,26 @@ public record MinecraftAtlasMetadata(
         return null;
     }
 
+    private static void require(boolean condition, String message) throws IOException {
+        if (!condition) {
+            throw new IOException(message);
+        }
+    }
+
     public record Sidecar(String resource, String overlay, String mcmeta) {
     }
 
-    public record Entry(String resource, String overlay, int x, int y, int width, int height, String mcmeta) {
+    public record Entry(
+            int id,
+            String resource,
+            String overlay,
+            int x,
+            int y,
+            int width,
+            int height,
+            int sourceWidth,
+            int sourceHeight,
+            String mcmeta
+    ) {
     }
 }

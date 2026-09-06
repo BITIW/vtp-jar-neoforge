@@ -49,16 +49,61 @@ class VrawtexDecoderTest {
     }
 
     @Test
+    void decodesNormalAlphaWithEveryPredictor() throws IOException {
+        byte[] rgba = {
+                1, 2, 3, 0,
+                4, 5, 6, 17,
+                7, 8, 9, 64,
+                10, 11, 12, 127,
+                13, 14, 15, (byte) 128,
+                16, 17, 18, (byte) 191,
+                19, 20, 21, (byte) 254,
+                22, 23, 24, (byte) 255,
+                25, 26, 27, 33
+        };
+
+        for (int predictor = 0; predictor <= 3; predictor++) {
+            byte[] encoded = fixture(3, 3, rgba, 0, 2,
+                    new int[]{predictor, predictor, predictor, predictor});
+            assertArrayEquals(rgba, VrawtexDecoder.decode(encoded).rgba(),
+                    "alpha mismatch for predictor " + predictor);
+        }
+    }
+
+    @Test
+    void decodesU16AndRoundsSamplesToRgba8() throws IOException {
+        int[] rgba16 = {
+                0, 257, 65535, 0,
+                1000, 2000, 3000, 4369,
+                65535, 32768, 128, 16448,
+                40000, 50000, 60000, 32639,
+                12345, 23456, 34567, 32896,
+                54321, 43210, 32100, 65535
+        };
+
+        byte[] decoded = VrawtexDecoder.decode(
+                fixture16(3, 2, rgba16, 3, new int[]{1, 2, 3, 2})
+        ).rgba();
+        byte[] expected = new byte[rgba16.length];
+        for (int i = 0; i < rgba16.length; i++) {
+            expected[i] = (byte) ((rgba16[i] + 128) / 257);
+        }
+        assertArrayEquals(expected, decoded);
+    }
+
+    @Test
     void decodesMinecraftAtlasMetadataVersion2() throws IOException {
         byte[] bytes;
         try (MessageBufferPacker packer = MessagePack.newDefaultBufferPacker()) {
-            packer.packMapHeader(5);
+            packer.packMapHeader(6);
             packer.packString("kind").packString("vrawtex.minecraft_atlas");
             packer.packString("version").packInt(2);
+            packer.packString("pad").packInt(1);
             packer.packString("pack_mcmeta").packNil();
             packer.packString("sidecars").packArrayHeader(0);
             packer.packString("entries").packArrayHeader(1);
-            packer.packMapHeader(8);
+            packer.packMapHeader(10);
+            packer.packString("id").packInt(7);
             packer.packString("resource").packString("minecraft:textures/block/stone.png");
             packer.packString("overlay").packNil();
             packer.packString("x").packInt(2);
@@ -66,6 +111,7 @@ class VrawtexDecoderTest {
             packer.packString("w").packInt(16);
             packer.packString("h").packInt(16);
             packer.packString("source_width").packInt(16);
+            packer.packString("source_height").packInt(16);
             packer.packString("mcmeta").packNil();
             bytes = packer.toByteArray();
         }
@@ -74,6 +120,7 @@ class VrawtexDecoderTest {
         assertEquals(1, metadata.entries().size());
         assertEquals("minecraft:textures/block/stone.png", metadata.entries().getFirst().resource());
         assertEquals(16, metadata.entries().getFirst().width());
+        assertEquals(16, metadata.entries().getFirst().sourceHeight());
     }
 
     private static byte[] fixture(int width, int height, byte[] rgba, int alphaMode, int transform, int[] predictors) {
@@ -122,6 +169,43 @@ class VrawtexDecoderTest {
         return output.toByteArray();
     }
 
+    private static byte[] fixture16(int width, int height, int[] rgba, int transform,
+                                    int[] predictors) {
+        int pixels = width * height;
+        List<int[]> planes = new ArrayList<>();
+        for (int channel = 0; channel < 4; channel++) {
+            int[] plane = new int[pixels];
+            for (int i = 0; i < pixels; i++) {
+                plane[i] = rgba[i * 4 + channel];
+            }
+            planes.add(plane);
+        }
+        applyColorTransform16(planes, transform);
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        int featureByte = 1 | transform << 4;
+        int flags = 2 << 16 | featureByte << 8 | 4;
+        long dimensions = (long) width << 32 | height;
+        output.writeBytes(new byte[]{'V', 'R', 'T', 'X', 2});
+        output.writeBytes(leInt(flags));
+        output.writeBytes(leLong(dimensions));
+        for (int channel = 0; channel < 4; channel++) {
+            int[] predicted = applyPredictor16(
+                    planes.get(channel),
+                    width,
+                    height,
+                    predictors[channel]
+            );
+            byte[] stream = u16Le(predicted);
+            byte[] compressed = Zstd.compress(stream);
+            output.writeBytes(leLong(stream.length));
+            output.writeBytes(leLong(compressed.length));
+            output.write(predictors[channel]);
+            output.writeBytes(compressed);
+        }
+        return output.toByteArray();
+    }
+
     private static byte[] applyPredictor(byte[] source, int width, int height, int predictor) {
         byte[] result = new byte[source.length];
         for (int y = 0; y < height; y++) {
@@ -151,6 +235,28 @@ class VrawtexDecoderTest {
         return pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
     }
 
+    private static int[] applyPredictor16(int[] source, int width, int height, int predictor) {
+        int[] result = new int[source.length];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int index = y * width + x;
+                int current = source[index];
+                int left = x == 0 ? 0 : source[index - 1];
+                int up = y == 0 ? 0 : source[index - width];
+                int upLeft = x == 0 || y == 0 ? 0 : source[index - width - 1];
+                int predicted = switch (predictor) {
+                    case 0 -> 0;
+                    case 1 -> x == 0 ? 0 : left;
+                    case 2 -> paeth(left, up, upLeft);
+                    case 3 -> up;
+                    default -> throw new IllegalArgumentException();
+                };
+                result[index] = current - predicted & 0xffff;
+            }
+        }
+        return result;
+    }
+
     private static void applyColorTransform(List<byte[]> planes, int transform) {
         for (int i = 0; i < planes.get(0).length; i++) {
             byte r = planes.get(0)[i];
@@ -167,6 +273,33 @@ class VrawtexDecoderTest {
                 planes.get(1)[i] = (byte) (g - b);
             }
         }
+    }
+
+    private static void applyColorTransform16(List<int[]> planes, int transform) {
+        for (int i = 0; i < planes.get(0).length; i++) {
+            int r = planes.get(0)[i];
+            int g = planes.get(1)[i];
+            int b = planes.get(2)[i];
+            if (transform == 1) {
+                planes.get(0)[i] = r - g & 0xffff;
+                planes.get(2)[i] = b - g & 0xffff;
+            } else if (transform == 2) {
+                planes.get(1)[i] = g - r & 0xffff;
+                planes.get(2)[i] = b - r & 0xffff;
+            } else if (transform == 3) {
+                planes.get(0)[i] = r - b & 0xffff;
+                planes.get(1)[i] = g - b & 0xffff;
+            }
+        }
+    }
+
+    private static byte[] u16Le(int[] samples) {
+        byte[] bytes = new byte[samples.length * 2];
+        for (int i = 0; i < samples.length; i++) {
+            bytes[i * 2] = (byte) samples[i];
+            bytes[i * 2 + 1] = (byte) (samples[i] >>> 8);
+        }
+        return bytes;
     }
 
     private static byte[] leInt(int value) {

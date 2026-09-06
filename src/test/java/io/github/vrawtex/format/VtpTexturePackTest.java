@@ -11,6 +11,7 @@ import java.nio.ByteOrder;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VtpTexturePackTest {
@@ -57,6 +58,39 @@ class VtpTexturePackTest {
         assertEquals(2, atlasBlob.entries());
         assertArrayEquals(atlas, VtpTexturePack.copyBlob(bytes,
                 new VtpTexturePack.Blob(atlasBlob.offset(), atlasBlob.length(), "vrawtex")));
+    }
+
+    @Test
+    void rejectsOverlappingBlobRanges() {
+        byte[] header;
+        try {
+            header = header(0, 0, 0);
+            for (int i = 0; i < 8; i++) {
+                long blobSectionOffset = 18L + header.length;
+                byte[] next = header(
+                        blobSectionOffset,
+                        blobSectionOffset,
+                        blobSectionOffset + 2
+                );
+                if (next.length == header.length) {
+                    header = next;
+                    break;
+                }
+                header = next;
+            }
+        } catch (IOException exception) {
+            throw new AssertionError(exception);
+        }
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        output.writeBytes(new byte[]{'V', 'R', 'A', 'W', 'V', 'T', 'P', 0});
+        output.writeBytes(leShort(1));
+        output.writeBytes(leLong(header.length));
+        output.writeBytes(header);
+        output.writeBytes(new byte[9]);
+
+        byte[] bytes = output.toByteArray();
+        assertThrows(IOException.class, () -> VtpTexturePack.decode(bytes));
     }
 
     private static byte[] header(long blobSectionOffset, long iconOffset, long atlasOffset) throws IOException {

@@ -19,15 +19,19 @@ import net.minecraft.server.packs.metadata.MetadataSectionSerializer;
 import net.minecraft.server.packs.metadata.pack.PackMetadataSection;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.resources.IoSupplier;
+import net.minecraft.util.FastColor;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -46,32 +50,43 @@ public final class VrawtexPackResources extends AbstractPackResources {
         this.textures = new LinkedHashMap<>();
         this.metadataResources = new LinkedHashMap<>();
 
-        byte[] bytes = Files.readAllBytes(packPath);
         byte[] loadedIconBytes = null;
         VrawtexImage loadedIconImage = null;
 
-        if (VtpTexturePack.isTexturePack(bytes)) {
-            VtpTexturePack pack = VtpTexturePack.decode(bytes);
+        if (isTexturePack(packPath)) {
+            VtpTexturePack pack = VtpTexturePack.readHeader(packPath);
             Set<String> activeOverlays = activeOverlays(pack.packMcmeta(), packFormat);
             addSidecars(pack.sidecars(), activeOverlays);
 
             for (VtpTexturePack.AtlasBlob atlasBlob : pack.atlases()) {
-                byte[] atlasBytes = VtpTexturePack.copyBlob(bytes, new VtpTexturePack.Blob(atlasBlob.offset(), atlasBlob.length(), "vrawtex"));
+                byte[] atlasBytes = readBlob(packPath, atlasBlob.offset(), atlasBlob.length());
                 VrawtexImage atlas = VrawtexDecoder.decode(atlasBytes);
-                addAtlas(atlas, MinecraftAtlasMetadata.decode(atlas.metadata()), activeOverlays);
+                MinecraftAtlasMetadata metadata = MinecraftAtlasMetadata.decode(atlas.metadata());
+                validateAtlasDeclaration(atlasBlob, atlas, metadata);
+                addAtlas(atlas, metadata, activeOverlays);
             }
 
             if (pack.icon() != null) {
-                byte[] icon = VtpTexturePack.copyBlob(bytes, pack.icon());
-                if ("vrawtex".equals(pack.icon().format())) {
+                byte[] icon = readBlob(packPath, pack.icon().offset(), pack.icon().length());
+                String format = pack.icon().format() == null
+                        ? ""
+                        : pack.icon().format().toLowerCase(java.util.Locale.ROOT);
+                if ("vrawtex".equals(format)) {
                     loadedIconImage = VrawtexDecoder.decode(icon);
-                } else {
+                } else if ("png".equals(format)) {
                     loadedIconBytes = icon;
+                } else {
+                    VrawtexMod.LOGGER.warn(
+                            "Ignoring unsupported legacy VTP icon format '{}' in {}",
+                            format,
+                            packPath
+                    );
                 }
             }
 
             this.packMetadata = new PackMetadataSection(Component.literal(pack.description() == null ? "" : pack.description()), packFormat);
         } else {
+            byte[] bytes = Files.readAllBytes(packPath);
             VrawtexImage atlas = VrawtexDecoder.decode(bytes);
             MinecraftAtlasMetadata metadata = MinecraftAtlasMetadata.decode(atlas.metadata());
             Set<String> activeOverlays = activeOverlays(metadata.packMcmeta(), packFormat);
@@ -86,6 +101,39 @@ public final class VrawtexPackResources extends AbstractPackResources {
         textures.keySet().stream().map(ResourceLocation::getNamespace).forEach(namespaceSet::add);
         metadataResources.keySet().stream().map(ResourceLocation::getNamespace).forEach(namespaceSet::add);
         this.namespaces = Set.copyOf(namespaceSet);
+    }
+
+    private static boolean isTexturePack(Path path) throws IOException {
+        byte[] prefix = new byte[8];
+        try (InputStream input = Files.newInputStream(path)) {
+            int read = input.readNBytes(prefix, 0, prefix.length);
+            return read == prefix.length && VtpTexturePack.isTexturePack(prefix);
+        }
+    }
+
+    private static byte[] readBlob(Path path, long offset, long length) throws IOException {
+        int size;
+        try {
+            size = Math.toIntExact(length);
+        } catch (ArithmeticException exception) {
+            throw new IOException("VTP blob is too large for this build", exception);
+        }
+        byte[] bytes = new byte[size];
+        ByteBuffer target = ByteBuffer.wrap(bytes);
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long position = offset;
+            while (target.hasRemaining()) {
+                int read = channel.read(target, position);
+                if (read < 0) {
+                    throw new IOException("truncated VTP blob");
+                }
+                if (read == 0) {
+                    continue;
+                }
+                position += read;
+            }
+        }
+        return bytes;
     }
 
     private void addAtlas(VrawtexImage atlas, MinecraftAtlasMetadata metadata, Set<String> activeOverlays) throws IOException {
@@ -189,12 +237,12 @@ public final class VrawtexPackResources extends AbstractPackResources {
     public NativeImage loadNativeImage(ResourceLocation location) throws IOException {
         TextureEntry texture = textures.get(location);
         if (texture == null) {
-            return null;
+            throw new IOException("missing VRAWTEX texture: " + location);
         }
         return copyRect(texture.atlas(), texture.entry());
     }
 
-    private static NativeImage copyRect(VrawtexImage atlas, MinecraftAtlasMetadata.Entry entry) {
+    static NativeImage copyRect(VrawtexImage atlas, MinecraftAtlasMetadata.Entry entry) {
         NativeImage image = new NativeImage(entry.width(), entry.height(), false);
         byte[] rgba = atlas.rgba();
         for (int y = 0; y < entry.height(); y++) {
@@ -204,13 +252,13 @@ public final class VrawtexPackResources extends AbstractPackResources {
                 int g = rgba[source + 1] & 0xff;
                 int b = rgba[source + 2] & 0xff;
                 int a = rgba[source + 3] & 0xff;
-                image.setPixelRGBA(x, y, a << 24 | b << 16 | g << 8 | r);
+                image.setPixelRGBA(x, y, FastColor.ABGR32.color(a, b, g, r));
             }
         }
         return image;
     }
 
-    private static NativeImage copyWholeImage(VrawtexImage image) {
+    static NativeImage copyWholeImage(VrawtexImage image) {
         NativeImage nativeImage = new NativeImage(image.width(), image.height(), false);
         byte[] rgba = image.rgba();
         for (int y = 0; y < image.height(); y++) {
@@ -220,7 +268,7 @@ public final class VrawtexPackResources extends AbstractPackResources {
                 int g = rgba[source + 1] & 0xff;
                 int b = rgba[source + 2] & 0xff;
                 int a = rgba[source + 3] & 0xff;
-                nativeImage.setPixelRGBA(x, y, a << 24 | b << 16 | g << 8 | r);
+                nativeImage.setPixelRGBA(x, y, FastColor.ABGR32.color(a, b, g, r));
             }
         }
         return nativeImage;
@@ -228,8 +276,26 @@ public final class VrawtexPackResources extends AbstractPackResources {
 
     private static void validateEntry(VrawtexImage atlas, MinecraftAtlasMetadata.Entry entry) throws IOException {
         if (entry.x() < 0 || entry.y() < 0 || entry.width() <= 0 || entry.height() <= 0
-                || entry.x() + entry.width() > atlas.width() || entry.y() + entry.height() > atlas.height()) {
+                || (long) entry.x() + entry.width() > atlas.width()
+                || (long) entry.y() + entry.height() > atlas.height()) {
             throw new IOException("atlas entry is outside image: " + entry.resource());
+        }
+    }
+
+    private static void validateAtlasDeclaration(
+            VtpTexturePack.AtlasBlob declared,
+            VrawtexImage decoded,
+            MinecraftAtlasMetadata metadata
+    ) throws IOException {
+        if (declared.width() != decoded.width() || declared.height() != decoded.height()) {
+            throw new IOException(
+                    "VTP atlas #" + declared.index() + " dimensions do not match its VRAWTEX blob"
+            );
+        }
+        if (declared.entries() != metadata.entries().size()) {
+            throw new IOException(
+                    "VTP atlas #" + declared.index() + " entry count does not match its metadata"
+            );
         }
     }
 
